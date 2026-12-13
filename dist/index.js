@@ -3,6 +3,7 @@ import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import { CallToolRequestSchema, ListToolsRequestSchema, } from '@modelcontextprotocol/sdk/types.js';
 import axios from 'axios';
 import { readFileSync } from 'node:fs';
+import { probeEverythingHttp, startSemanticHealthMonitor } from './backendHealth.js';
 function loadEverythingConfig() {
     const fallback = { apiUrl: 'http://localhost:9090', auth: '' };
     try {
@@ -204,7 +205,6 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
     console.error(`[MCP] Received tool call: ${request.params.name}`);
     if (request.params.name === 'search_files') {
         const args = request.params.arguments;
-        console.error(`[DEBUG] Received search request with args:`, JSON.stringify(args, null, 2));
         try {
             const scopedQuery = args.path
                 ? `path:"${String(args.path)}" ${args.query}`
@@ -244,15 +244,15 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
                 ...(EVERYTHING_AUTH ? { 'Authorization': EVERYTHING_AUTH } : {}),
                 'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8',
             };
-            console.error(`[DEBUG] Making request to: ${url}`);
-            console.error(`[DEBUG] Headers:`, JSON.stringify({
-                Accept: headers.Accept,
-                Authorization: headers.Authorization ? '[REDACTED]' : '[UNSET]',
-            }, null, 2));
-            const response = await axios.get(url, { headers });
-            console.error(`[DEBUG] Response status: ${response.status}`);
-            console.error(`[DEBUG] Response data type: ${typeof response.data}`);
-            console.error(`[DEBUG] Response data:`, JSON.stringify(response.data, null, 2));
+            // Explicitly avoid ambient proxies, redirection and unbounded responses.
+            const response = await axios.get(url, {
+                headers, proxy: false, maxRedirects: 0, timeout: 10_000,
+                maxContentLength: 8 * 1024 * 1024,
+            });
+            if (!Array.isArray(response.data?.results) ||
+                !Number.isFinite(response.data?.totalResults)) {
+                throw new Error('Invalid Everything search response');
+            }
             // Helper function to convert Windows FILETIME to ISO string
             const filetimeToIso = (filetime) => {
                 if (!filetime)
@@ -308,16 +308,12 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
                 ],
                 structuredContent,
             };
-            console.error(`[MCP] Sending response:`, JSON.stringify(responsePayload, null, 2));
             return responsePayload;
         }
-        catch (error) {
-            console.error(`[DEBUG] Error occurred:`, error);
-            if (error instanceof Error) {
-                console.error(`[DEBUG] Error message: ${error.message}`);
-                console.error(`[DEBUG] Error stack: ${error.stack}`);
-            }
-            const message = `Error searching Everything: ${error instanceof Error ? error.message : String(error)}`;
+        catch {
+            // Do not leak query paths, raw result metadata or Axios config to logs.
+            console.error('[MCP] search_files backend unavailable');
+            const message = 'Everything search backend unavailable';
             const structuredContent = {
                 totalResults: 0,
                 resultsReturned: 0,
@@ -341,6 +337,5 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
 const transport = new StdioServerTransport();
 server.connect(transport);
 console.error('Everything MCP server started');
-console.error(`[DEBUG] EVERYTHING_API_URL: ${EVERYTHING_API_URL}`);
-console.error(`[DEBUG] EVERYTHING_AUTH: ${EVERYTHING_AUTH ? '[SET]' : '[NOT SET]'}`);
+startSemanticHealthMonitor(() => probeEverythingHttp(EVERYTHING_API_URL, EVERYTHING_AUTH), (message) => console.error(message));
 //# sourceMappingURL=index.js.map
